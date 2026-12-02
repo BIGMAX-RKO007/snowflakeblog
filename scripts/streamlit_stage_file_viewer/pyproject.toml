@@ -1,0 +1,12 @@
+[project]
+name = "streamlit-stage-file-viewer"
+requires-python = "~=3.11.0"
+version = "0.1.0"
+description = "Streamlit in Snowflake app to browse and preview PDF/Excel/CSV/HTML files stored in a stage"
+dependencies = [
+    "streamlit[snowflake]",
+    "pandas",
+    "openpyxl>=3.1",
+    "xlrd>=2.0.1",
+    "pypdf>=4.0",
+]

@@ -1,0 +1,13 @@
+{
+  "app": "stage-file-viewer",
+  "version": "0.1.0",
+  "runtime": "streamlit-in-snowflake",
+  "stage": "@DOC_VIEWER_DB.DOCS.DOC_STAGE",
+  "supported_formats": ["pdf", "xlsx", "xls", "csv", "html", "json", "md", "txt", "png", "jpg", "svg"],
+  "limits": {
+    "max_preview_rows": 500,
+    "max_pdf_pages": 20,
+    "max_inline_mb": 15
+  },
+  "owner": "data-platform-team"
+}

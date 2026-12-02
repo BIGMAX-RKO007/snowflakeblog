@@ -1,0 +1,7 @@
+# Streamlit 主题与 SiS 防烧钱休眠配置
+[theme]
+base = "light"
+primaryColor = "#0FDC78"
+
+[snowflake.sleep]
+streamlitSleepTimeoutMinutes = 15

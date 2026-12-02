@@ -5,6 +5,7 @@
 > - **近代的ライフサイクル確立**：モダンワークスペース（Workspace）を軸とする **Dev（安全隔離開発） $\to$ Test（即時検証） $\to$ Deploy（ワンクリック展開）** の標準リリースフローを確立；
 > - **本番の落とし穴回避**：15 分 WebSocket 自動切断スリープ機能と `.streamlit/config.toml` による課金防護壁を完全解説；
 > - **環境前提ゼロの事実主義**：東京リージョンの実稼働 Snowflake アカウント（`mvfryvt-nv04752`）で全コードを検証済み。再現可能な本番水準のスキーマ探査ダッシュボード（Schema Table Inspector）を提供します。
+> - **非構造化ファイルの実践**：10.1 / 10.2 を追加。ローカルと SiS のデュアルモードで動作する Stage ファイルビューア（PDF / Excel / CSV / HTML）を提供し、8 種類のサンプルでローカル検証済み。
 
 ---
 
@@ -467,12 +468,926 @@ st.info("🔒 **本番環境コスト防護**：主要メタデータクエリ�
 
 ---
 
+## 10.1 拡張実践：Stage 多形式ファイルビューア（ローカル開発とテスト）
+
+> 前節の Schema Table Inspector は「**構造化テーブル**」の探索でした。本節では「**Stage 上の非構造化ファイル**（PDF、Excel、CSV、HTML など）を直接プレビューする」という、もう一つの頻出要件を扱います。しかも、同じコードが SiS でもローカル開発機でも動作することを前提にします。
+
+### 10.1.0 本節の作業順序（何を先に、何を後に）
+
+| 順序 | やること | 対応する小節 |
+| :---: | :--- | :--- |
+| 1 | 対応形式と上限を確認する | 10.1.1 |
+| 2 | ディレクトリを作り、`streamlit_app.py` と `requirements-local.txt` を配置 | 10.1.2 / 10.1.4 |
+| 3 | `sample_files/` にローカル検証用データを用意 | 10.1.4 |
+| 4 | mise + uv で `.venv` を作成し、依存関係をインストール | 10.1.5 |
+| 5 | Streamlit を起動し、「ローカルサンプル」で順番に確認 | 10.1.5 |
+| 6 | テストマトリクスで 8 形式すべての合格を確認 | 10.1.6 |
+| 7 | Stage を作成し、ファイルをアップロードして SiS へデプロイ | 10.2 |
+
+> 1 → 7 の順で進めてください。10.1.4 のソースコードは長いため、最初はファイルごとコピーし、その後 10.1.3 の設計説明へ戻る読み方でも構いません。
+
+### 10.1.1 業務要件と対応形式
+
+| ファイル形式 | プレビュー実装 | 保護上限 |
+| :--- | :--- | :--- |
+| **PDF** | `st.pdf` による埋め込み → 不可時は base64 iframe → さらに `pypdf` でテキスト抽出 | 15 MB / 先頭 20 ページ |
+| **Excel** | `openpyxl` / `xlrd` で解析。複数シートは自動でタブ化 | 各シート先頭 500 行 |
+| **CSV** | `pandas` + 区切り文字の自動判定 + 6 種類のエンコーディングフォールバック | 先頭 500 行 |
+| **HTML** | サンドボックス iframe で描画。ソース表示付き | 高さ 640px |
+| **JSON / Markdown / テキスト** | `st.json` / `st.markdown` / `st.code` | 先頭 20,000 文字 |
+| **画像** | `st.image`。SVG のみサンドボックス iframe | 15 MB |
+| **その他バイナリ** | 解析せず、元ファイルのダウンロードのみ提供 | — |
+
+設計上の制約：
+
+1. ファイルは**ローカルディスクに保存せず**、`SnowflakeFile` で Stage から直接バイトストリームを読み込む；
+2. ファイル一覧は `LIST @stage` を使用し、サブディレクトリの再帰・拡張子フィルタ・ファイル名キーワードに対応；
+3. 一覧と解析結果は `@st.cache_data(ttl=300)` でキャッシュし、無駄なコンピュート起動を防ぐ；
+4. 権限は Snowflake ユーザーを完全に継承し、アプリ内に認証情報を保存しない。
+
+### 10.1.2 プロジェクト構成
+
+```text
+scripts/streamlit_stage_file_viewer/
+├── streamlit_app.py                 # メインアプリ（ローカル / SiS デュアルモード）
+├── requirements-local.txt           # ローカル uv 環境の依存関係
+├── snowflake.yml                    # Snowflake CLI v2 プロジェクト定義（SiS 用）
+├── pyproject.toml                   # コンテナランタイムの依存関係（SiS 用）
+├── .streamlit/
+│   └── config.toml                  # テーマ + SiS 15 分スリープ（SiS 用）
+├── setup_stage_and_data.sql         # Database / Stage / 権限 / アップロード例
+└── sample_files/                    # ローカル検証用サンプル（Stage を模擬）
+    ├── sales_2026.csv
+    ├── monthly_report.html
+    ├── config.json
+    ├── readme.md
+    ├── logo.svg
+    ├── summary.xlsx
+    ├── sample.pdf
+    └── finance/summary.csv
+```
+
+用途別の最小構成：
+
+- **ローカルで動かすだけ**：`streamlit_app.py` + `requirements-local.txt` + `sample_files/` の 3 点；
+- **SiS へデプロイ**：さらに `pyproject.toml`、`.streamlit/config.toml`、`snowflake.yml`；
+- **Stage の準備**：`setup_stage_and_data.sql` を実行。
+
+### 10.1.3 デュアル実行モード：なぜ `get_active_session()` を直接呼べないのか
+
+`get_active_session()` は SiS ランタイムでのみ利用できます。ローカルで直接 import すると、`snowflake-snowpark-python` が無い場合に失敗します。そこでメインアプリは次の 3 段階で判定します：
+
+```python
+try:
+    from snowflake.snowpark.context import get_active_session
+except ImportError:          # ローカルに Snowpark が無い場合
+    get_active_session = None
+
+@st.cache_resource
+def detect_sis_session():
+    if get_active_session is None:
+        return None
+    try:
+        return get_active_session()
+    except Exception:
+        return None
+
+SIS_SESSION = detect_sis_session()
+```
+
+- **SiS モード**：`SIS_SESSION` が非 NULL。データソースは Stage 固定で、サイドバーに Stage 設定を表示；
+- **ローカルモード**：`SIS_SESSION` が NULL。サイドバーに「ローカルサンプル / Snowflake Stage」のラジオボタンを表示。
+  - 「ローカルサンプル」：`sample_files/` を読み込み、Snowflake の認証情報は不要；
+  - 「Snowflake Stage」：`st.connection("snowflake")` で実 Stage を読み込み。`connections.toml` の設定が必要。
+
+Stage ファイル読み込みの核心は次の 2 行だけです：
+
+```python
+from snowflake.snowpark.files import SnowflakeFile
+
+with SnowflakeFile.open("@DB.SCHEMA.DOC_STAGE/finance/report.pdf", "rb") as f:
+    data = f.read()
+```
+
+### 10.1.4 プロジェクトファイルの作成（まずファイル、次に実行）
+
+> 以下のアプリ本体は中国語版と共通のため、**コメントと UI 文言は中国語**です。ロジックは言語非依存で、そのまま動作します。日本語 UI にしたい場合は、この節の末尾にある対応表を参考に文字列を置換してください。
+
+#### ① ローカル依存関係：`requirements-local.txt`
+
+```text
+# ローカル開発・テスト用（SiS デプロイには使用しない）
+# SiS コンテナランタイムは pyproject.toml で依存関係をインストールする
+streamlit>=1.50
+pandas>=2.2
+openpyxl>=3.1
+xlrd>=2.0.1
+pypdf>=4.0
+```
+
+`requirements-local.txt`（UTF-8）として保存します。
+
+#### ② メインプログラム：`streamlit_app.py`
+
+ソースは 6 つのブロックに分かれています。まず以下の地図を確認してから読むと理解しやすくなります：
+
+| ブロック | 主な関数 | 役割 |
+| :--- | :--- | :--- |
+| ランタイム判定 | `detect_sis_session` | SiS かローカルかを判定 |
+| 基本ユーティリティ | `normalize_stage` / `to_stage_url` | Stage 名の検証、LIST パスの正規化 |
+| ファイル一覧 | `list_stage_files` / `list_demo_files` | `LIST @stage` またはローカル走査 |
+| ファイル読み込み | `read_stage_bytes` / `read_file_bytes` | `SnowflakeFile` によるバイトストリーム読み込み |
+| 形式解析 | `load_csv` / `load_excel` / `load_pdf_text` | キャッシュ付きの形式解析 |
+| 画面本体 | サイドバー → 一覧 → 選択 → プレビュー → ダウンロード | インタラクションと描画 |
+
+完全なコードは以下です。`streamlit_app.py`（UTF-8、BOM なし）として保存してください：
+
+```python
+# ==============================================================================
+# 文件名称: streamlit_app.py
+# 核心用途: Streamlit in Snowflake —— Stage 多格式文件查看器
+# 适用环境: SiS 容器运行时（Container Runtime） / 本地 Streamlit（示例文件模式）
+# 支持格式: PDF / Excel / CSV / HTML / JSON / Markdown / 文本 / 图片 / 其他二进制
+# 运行机理:
+#   1. SiS 内通过 get_active_session() 复用当前用户的 Snowflake 会话
+#   2. 本地未登录 Snowflake 时自动进入示例文件模式，直接读取 sample_files/
+#   3. Stage 文件通过 SnowflakeFile 读取字节流，不落本地磁盘
+#   4. 列表与解析结果均带缓存，避免交互时重复扫描与唤醒算力
+# ==============================================================================
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+try:
+    from snowflake.snowpark.context import get_active_session
+except ImportError:  # 本地未安装 snowflake-snowpark-python 时走示例文件模式
+    get_active_session = None
+
+# ---------------------------- 全局参数（按需调整） ----------------------------
+DEFAULT_STAGE = "@DOC_VIEWER_DB.DOCS.DOC_STAGE"  # 默认 Stage，可在侧边栏覆盖
+BASE_DIR = Path(__file__).resolve().parent
+SAMPLE_DIR = BASE_DIR / "sample_files"  # 本地示例文件目录
+
+MAX_PREVIEW_ROWS = 500          # 表格类文件最多预览行数
+MAX_TEXT_CHARS = 20_000         # 文本类文件最多展示字符数
+MAX_PDF_PAGES = 20              # PDF 最多提取页数
+MAX_INLINE_BYTES = 15 * 1024 * 1024  # 超过 15 MB 不做浏览器内嵌预览
+
+STAGE_RE = re.compile(r"^@?[A-Za-z0-9_$.\-]+$")
+PREFIX_RE = re.compile(r"^[A-Za-z0-9_$.\-/]*$")
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+EXCEL_EXTS = {".xlsx", ".xlsm", ".xls"}
+TEXT_EXTS = {".txt", ".log", ".sql", ".xml", ".yaml", ".yml", ".ini", ".conf"}
+
+MIME_TYPES = {
+    ".pdf": "application/pdf",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
+    ".csv": "text/csv",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".json": "application/json",
+    ".md": "text/markdown",
+    ".txt": "text/plain",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+}
+
+st.set_page_config(page_title="Stage 文件查看器", page_icon="📂", layout="wide")
+
+
+# ---------------------------- 运行时探测 ----------------------------
+@st.cache_resource(show_spinner=False)
+def detect_sis_session():
+    """在 SiS 中返回当前会话；本地运行时返回 None。"""
+    if get_active_session is None:
+        return None
+    try:
+        return get_active_session()
+    except Exception:
+        return None
+
+
+SIS_SESSION = detect_sis_session()
+
+
+def get_local_snowflake_session():
+    """本地通过 connections.toml 连接 Snowflake，供真实 Stage 调试使用。"""
+    connection = st.connection("snowflake", type="snowflake")
+    return connection.session()
+
+
+# ---------------------------- 基础工具 ----------------------------
+def normalize_stage(stage: str) -> str:
+    """校验并规范化 Stage 名称，避免 LIST 语句被注入。"""
+    stage = stage.strip()
+    if not stage:
+        raise ValueError("Stage 名称不能为空")
+    if not stage.startswith("@"):
+        stage = "@" + stage
+    if not STAGE_RE.match(stage):
+        raise ValueError("Stage 名称包含非法字符")
+    return stage.rstrip("/")
+
+
+def stage_leaf(stage: str) -> str:
+    """取 Stage 的叶子名称，例如 @DB.SCHEMA.DOC_STAGE -> DOC_STAGE。"""
+    return normalize_stage(stage).lstrip("@").split(".")[-1].strip('"')
+
+
+def to_stage_url(stage: str, listed_name: str) -> str:
+    """把 LIST 返回的相对名称拼成 SnowflakeFile 可读取的 @stage/path 地址。
+
+    LIST 的 name 列可能带叶子 Stage 名（DOC_STAGE/...），也可能带全限定名
+    （DB.SCHEMA.DOC_STAGE/...），这里统一剥离后拼回界面上的完整 Stage，
+    避免依赖当前会话的 DATABASE/SCHEMA 上下文。
+    """
+    stage = normalize_stage(stage)
+    listed_name = str(listed_name)
+    if listed_name.startswith("@"):
+        return listed_name
+
+    stage_path = stage.lstrip("@")
+    lower_name = listed_name.lower()
+    if lower_name.startswith(stage_path.lower() + "/"):
+        relative = listed_name[len(stage_path) + 1:]
+    elif lower_name.startswith(stage_leaf(stage).lower() + "/"):
+        relative = listed_name.split("/", 1)[1]
+    else:
+        relative = listed_name.lstrip("/")
+    return f"{stage}/{relative}"
+
+
+def fmt_size(num: int) -> str:
+    """把字节数格式化为易读单位。"""
+    size = float(num)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def mime_for(name: str) -> str:
+    return MIME_TYPES.get(Path(name).suffix.lower(), "application/octet-stream")
+
+
+def decode_text(data: bytes) -> str:
+    """按常见编码依次尝试解码，覆盖日文/中文业务文件。"""
+    for encoding in ("utf-8-sig", "utf-8", "cp932", "shift_jis", "euc_jp"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+# ---------------------------- 文件清单 ----------------------------
+@st.cache_data(ttl=300, show_spinner=False, max_entries=16)
+def list_stage_files(stage: str, prefix: str, _session) -> pd.DataFrame:
+    """列出 Stage 下的文件；LIST 默认递归，prefix 可限定子目录。"""
+    stage = normalize_stage(stage)
+    prefix = prefix.strip().strip("/")
+    if prefix and not PREFIX_RE.match(prefix):
+        raise ValueError("子目录前缀包含非法字符")
+    target = f"{stage}/{prefix}" if prefix else stage
+
+    df = _session.sql(f"LIST {target}").to_pandas()
+    df.columns = [str(c).lower() for c in df.columns]
+    if "name" not in df.columns:
+        return pd.DataFrame(columns=["name", "size", "last_modified"])
+
+    if "type" in df.columns:
+        df = df[df["type"].astype(str).str.upper() == "FILE"]
+    df = df[~df["name"].astype(str).str.endswith("/")].copy()
+    if "size" not in df.columns:
+        df["size"] = 0
+    if "last_modified" not in df.columns:
+        df["last_modified"] = ""
+
+    df["size"] = pd.to_numeric(df["size"], errors="coerce").fillna(0).astype("int64")
+    return df[["name", "size", "last_modified"]].sort_values("name").reset_index(drop=True)
+
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=16)
+def list_demo_files() -> pd.DataFrame:
+    """本地示例模式：扫描 sample_files/ 目录，模拟 Stage 文件清单。"""
+    rows = []
+    if SAMPLE_DIR.exists():
+        for path in sorted(SAMPLE_DIR.rglob("*")):
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            rows.append(
+                {
+                    "name": path.relative_to(SAMPLE_DIR).as_posix(),
+                    "size": stat.st_size,
+                    "last_modified": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
+    return pd.DataFrame(rows, columns=["name", "size", "last_modified"])
+
+
+# ---------------------------- 文件读取 ----------------------------
+@st.cache_data(ttl=300, show_spinner=False, max_entries=32)
+def read_stage_bytes(stage_url: str, _session) -> bytes:
+    """直接从 Stage 读取文件字节流，不落本地磁盘。"""
+    from snowflake.snowpark.files import SnowflakeFile
+
+    try:
+        with SnowflakeFile.open(stage_url, "rb") as file_obj:
+            return file_obj.read()
+    except Exception:
+        # 兼容部分运行时：SnowflakeFile 不可用时回退到 Snowpark 文件流
+        stream = _session.file.get_stream(stage_url)
+        try:
+            return stream.read()
+        finally:
+            stream.close()
+
+
+def read_file_bytes(source: str, file_ref: str, session_obj) -> bytes:
+    """source=demo 读本地样例；其余读 Stage。"""
+    if source == "demo":
+        return (SAMPLE_DIR / file_ref).read_bytes()
+    return read_stage_bytes(file_ref, session_obj)
+
+
+# ---------------------------- 各格式解析（带缓存） ----------------------------
+@st.cache_data(ttl=300, show_spinner=False, max_entries=16)
+def load_csv(source: str, file_ref: str, size: int, _session) -> pd.DataFrame:
+    """size 仅用于让文件更新后缓存自动失效。"""
+    data = read_file_bytes(source, file_ref, _session)
+    errors: list[str] = []
+    for encoding in ("utf-8-sig", "utf-8", "cp932", "shift_jis", "euc_jp", "latin-1"):
+        try:
+            return pd.read_csv(
+                io.BytesIO(data),
+                encoding=encoding,
+                nrows=MAX_PREVIEW_ROWS,
+                sep=None,          # 自动嗅探分隔符
+                engine="python",
+            )
+        except Exception as exc:  # 编码错误、分隔符错误都在这里兜底
+            errors.append(f"{encoding}: {exc}")
+    raise ValueError("CSV 解析失败：" + errors[-1])
+
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=8)
+def load_excel(source: str, file_ref: str, size: int, _session) -> dict[str, pd.DataFrame]:
+    data = read_file_bytes(source, file_ref, _session)
+    return pd.read_excel(io.BytesIO(data), sheet_name=None, nrows=MAX_PREVIEW_ROWS)
+
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=8)
+def load_pdf_text(source: str, file_ref: str, size: int, _session) -> tuple[int, list[str]]:
+    """返回总页数与已提取的前 N 页文本；扫描版 PDF 可能为空。"""
+    from pypdf import PdfReader
+
+    data = read_file_bytes(source, file_ref, _session)
+    reader = PdfReader(io.BytesIO(data))
+    pages = reader.pages[:MAX_PDF_PAGES]
+    return len(reader.pages), [(page.extract_text() or "") for page in pages]
+
+
+# ---------------------------- 预览渲染 ----------------------------
+def render_pdf(source: str, file_ref: str, name: str, size: int, session_obj) -> None:
+    data = read_file_bytes(source, file_ref, session_obj)
+
+    rendered_inline = False
+    if len(data) <= MAX_INLINE_BYTES and hasattr(st, "pdf"):
+        try:
+            st.pdf(data, height=760)
+            rendered_inline = True
+        except Exception:
+            rendered_inline = False
+
+    if not rendered_inline and len(data) <= MAX_INLINE_BYTES:
+        encoded = base64.b64encode(data).decode("ascii")
+        components.html(
+            f'<iframe src="data:application/pdf;base64,{encoded}" width="100%" height="760" '
+            'style="border:1px solid #DADDE3;border-radius:8px;"></iframe>',
+            height=780,
+        )
+        rendered_inline = True
+
+    if not rendered_inline:
+        st.info("PDF 超过 15 MB 或当前运行时不支持内嵌预览，已跳过浏览器预览。")
+
+    with st.spinner("正在提取 PDF 文本..."):
+        try:
+            page_count, pages = load_pdf_text(source, file_ref, size, session_obj)
+        except Exception as exc:
+            st.info(f"PDF 文本提取不可用（{exc}），上方预览与下方下载仍可正常使用。")
+            return
+    st.caption(f"共 {page_count} 页，已提取前 {len(pages)} 页文本")
+    for index, text in enumerate(pages, start=1):
+        with st.expander(f"第 {index} 页", expanded=(index == 1)):
+            st.text(text[:MAX_TEXT_CHARS] or "（无可提取文本，可能是扫描版 PDF）")
+
+
+def render_excel(source: str, file_ref: str, size: int, session_obj) -> None:
+    with st.spinner("正在解析 Excel..."):
+        sheets = load_excel(source, file_ref, size, session_obj)
+    st.caption(f"共 {len(sheets)} 个工作表，每个工作表最多预览 {MAX_PREVIEW_ROWS} 行")
+    for tab, (sheet_name, df) in zip(st.tabs(list(sheets.keys())), sheets.items()):
+        with tab:
+            st.caption(f"{len(df)} 行 × {len(df.columns)} 列")
+            st.dataframe(df, width="stretch", hide_index=True)
+
+
+def render_csv(source: str, file_ref: str, size: int, session_obj) -> None:
+    with st.spinner("正在解析 CSV..."):
+        df = load_csv(source, file_ref, size, session_obj)
+    st.caption(f"预览前 {len(df)} 行 × {len(df.columns)} 列")
+    st.dataframe(df, width="stretch", hide_index=True)
+
+
+def render_html(source: str, file_ref: str, session_obj) -> None:
+    text = decode_text(read_file_bytes(source, file_ref, session_obj))
+    st.caption("HTML 在 Streamlit 沙盒 iframe 中渲染，请仅预览可信来源的文件。")
+    components.html(text, height=640)
+    with st.expander("查看 HTML 源码"):
+        st.code(text[:MAX_TEXT_CHARS], language="html")
+
+
+def render_text(source: str, file_ref: str, session_obj) -> None:
+    text = decode_text(read_file_bytes(source, file_ref, session_obj))
+    st.code(text[:MAX_TEXT_CHARS], language="text")
+
+
+def render_download(source: str, file_ref: str, name: str, session_obj) -> None:
+    try:
+        data = read_file_bytes(source, file_ref, session_obj)
+    except Exception as exc:
+        st.warning(f"无法读取文件用于下载：{exc}")
+        return
+    st.download_button(
+        "下载原始文件",
+        data=data,
+        file_name=Path(name).name,
+        mime=mime_for(name),
+    )
+
+
+# ---------------------------- 页面主体 ----------------------------
+st.title("📂 Stage 多格式文件查看器")
+st.caption("直接从 Snowflake 内部 Stage 读取 PDF / Excel / CSV / HTML 并在线预览 · 文件不落地")
+
+session_obj = None
+if SIS_SESSION is not None:
+    source = "stage"
+    session_obj = SIS_SESSION
+    with st.sidebar:
+        st.success("运行环境：Streamlit in Snowflake")
+        stage_input = st.text_input("Stage 名称", value=DEFAULT_STAGE, help="支持 @DB.SCHEMA.STAGE")
+        prefix_input = st.text_input("子目录前缀", value="", placeholder="例如 finance/2026")
+else:
+    with st.sidebar:
+        st.info("本地运行环境")
+        source_label = st.radio(
+            "数据源",
+            ["本地示例文件", "Snowflake Stage"],
+            index=0,
+            help="先看示例文件确认渲染效果；接真实数据时切换为 Snowflake Stage。",
+        )
+        source = "demo" if source_label == "本地示例文件" else "stage"
+        if source == "demo":
+            stage_input = ""
+            prefix_input = ""
+            st.caption(f"示例目录：`{SAMPLE_DIR}`")
+        else:
+            stage_input = st.text_input("Stage 名称", value=DEFAULT_STAGE, help="支持 @DB.SCHEMA.STAGE")
+            prefix_input = st.text_input("子目录前缀", value="", placeholder="例如 finance/2026")
+
+with st.sidebar:
+    ext_filter = st.multiselect(
+        "扩展名过滤",
+        ["pdf", "xlsx", "xls", "csv", "html", "htm", "json", "md", "txt", "png", "jpg", "jpeg", "gif", "svg"],
+        default=[],
+    )
+    keyword = st.text_input("文件名关键字", value="")
+    if st.button("刷新列表", width="stretch"):
+        st.cache_data.clear()
+        st.rerun()
+
+if source == "stage" and not SIS_SESSION:
+    try:
+        session_obj = get_local_snowflake_session()
+    except Exception as exc:
+        st.error(
+            "本地连接 Snowflake 失败。请先安装 `snowflake-snowpark-python`，"
+            f"并在 `~/.snowflake/connections.toml` 配置默认连接。错误信息：{exc}"
+        )
+        st.stop()
+
+try:
+    files = list_demo_files() if source == "demo" else list_stage_files(stage_input, prefix_input, session_obj)
+except Exception as exc:
+    st.error(f"读取文件列表失败：{exc}")
+    st.stop()
+
+if files.empty:
+    if source == "demo":
+        st.warning("示例目录为空，请确认 `sample_files/` 下是否已放置测试文件。")
+    else:
+        st.warning("该 Stage 下没有找到文件，请确认 Stage 名称、子目录前缀与 READ 权限。")
+    st.stop()
+
+files["ext"] = files["name"].map(lambda item: Path(str(item)).suffix.lower().lstrip("."))
+view = files.copy()
+if ext_filter:
+    view = view[view["ext"].isin(ext_filter)]
+if keyword.strip():
+    view = view[view["name"].str.contains(keyword.strip(), case=False, na=False)]
+
+metric_col1, metric_col2 = st.columns(2)
+metric_col1.metric("文件数量", f"{len(view)}")
+metric_col2.metric("合计大小", fmt_size(int(view["size"].sum())))
+
+with st.expander("文件清单", expanded=True):
+    listing = view[["name", "size", "last_modified"]].copy()
+    listing["size"] = listing["size"].map(fmt_size)
+    st.dataframe(
+        listing.rename(columns={"name": "文件名", "size": "大小", "last_modified": "最后修改"}),
+        width="stretch",
+        hide_index=True,
+    )
+
+if view.empty:
+    st.info("当前过滤条件下没有匹配文件，请调整扩展名或关键字。")
+    st.stop()
+
+size_map = dict(zip(view["name"], view["size"]))
+selected_name = st.selectbox(
+    "选择要预览的文件",
+    view["name"].tolist(),
+    format_func=lambda item: f"{Path(str(item)).name}  ({fmt_size(int(size_map[item]))})",
+)
+
+selected_row = view[view["name"] == selected_name].iloc[0]
+selected_size = int(selected_row["size"])
+if source == "demo":
+    file_ref = selected_name
+    location_text = str(SAMPLE_DIR / selected_name)
+else:
+    file_ref = to_stage_url(stage_input, selected_name)
+    location_text = file_ref
+
+st.subheader(Path(str(selected_name)).name)
+st.caption(f"`{location_text}` · {fmt_size(selected_size)} · 最后修改 {selected_row['last_modified']}")
+
+extension = Path(str(selected_name)).suffix.lower()
+try:
+    if extension == ".svg":
+        # st.image 对 SVG 字节流支持不稳定，这里放进沙盒 iframe 渲染
+        svg = decode_text(read_file_bytes(source, file_ref, session_obj))
+        components.html(
+            f'<div style="display:flex;justify-content:center;padding:8px">{svg}</div>',
+            height=180,
+        )
+    elif extension in IMAGE_EXTS:
+        st.image(read_file_bytes(source, file_ref, session_obj), caption=Path(str(selected_name)).name)
+    elif extension == ".pdf":
+        render_pdf(source, file_ref, selected_name, selected_size, session_obj)
+    elif extension in EXCEL_EXTS:
+        render_excel(source, file_ref, selected_size, session_obj)
+    elif extension == ".csv":
+        render_csv(source, file_ref, selected_size, session_obj)
+    elif extension in {".html", ".htm"}:
+        render_html(source, file_ref, session_obj)
+    elif extension == ".json":
+        raw = decode_text(read_file_bytes(source, file_ref, session_obj))
+        try:
+            st.json(json.loads(raw))
+        except json.JSONDecodeError:
+            st.code(raw[:MAX_TEXT_CHARS], language="json")
+    elif extension in {".md", ".markdown"}:
+        st.markdown(decode_text(read_file_bytes(source, file_ref, session_obj))[:MAX_TEXT_CHARS])
+    elif extension in TEXT_EXTS:
+        render_text(source, file_ref, session_obj)
+    else:
+        st.info(f"`{extension or '无扩展名'}` 暂不支持在线预览，可下载后使用本地工具打开。")
+except Exception as exc:
+    st.error(f"预览失败：{exc}")
+
+st.divider()
+render_download(source, file_ref, selected_name, session_obj)
+
+st.caption(
+    "成本提示：列表与解析结果均使用 `@st.cache_data(ttl=300)` 缓存，"
+    "表格最多预览 500 行，PDF 最多提取 20 页；SiS 中人员权限完全继承当前 Snowflake 用户。"
+)
+```
+
+**日本語 UI にしたい場合の主な置換対象：**
+
+| 中国語 | 日本語 |
+| :--- | :--- |
+| `Stage 文件查看器` | `Stage ファイルビューア` |
+| `文件数量` | `ファイル数` |
+| `合计大小` | `合計サイズ` |
+| `文件清单` | `ファイル一覧` |
+| `选择要预览的文件` | `プレビューするファイルを選択` |
+| `下载原始文件` | `元ファイルをダウンロード` |
+| `本地示例文件` | `ローカルサンプル` |
+| `Stage 名称` | `Stage 名` |
+| `子目录前缀` | `サブディレクトリ接頭辞` |
+| `刷新列表` | `一覧を更新` |
+
+#### ③ ローカルサンプル：`sample_files/`
+
+リポジトリには 8 個のサンプルファイルを同梱しています。ゼロから作る場合は、最低限 `sample_files/` を作成し、CSV と HTML を 1 つずつ配置してください：
+
+```powershell
+New-Item -ItemType Directory -Force sample_files | Out-Null
+
+@"
+取引日,顧客ID,商品,数量,単価
+2026-11-01,C0001,国内株式,100,1520.50
+2026-11-02,C0002,投資信託,20000,1.0234
+"@ | Set-Content -Encoding utf8 sample_files\demo.csv
+
+@"
+<!DOCTYPE html>
+<html><body>
+  <h1>Stage Viewer Demo</h1>
+  <p>HTML プレビュー成功。</p>
+</body></html>
+"@ | Set-Content -Encoding utf8 sample_files\demo.html
+```
+
+- Excel / PDF はバイナリのため、テキストでは作成できません。リポジトリの `summary.xlsx`、`sample.pdf` をコピーするか、業務ファイルに差し替えてください；
+- `sample_files/` が空の場合、ローカルモードは「サンプルディレクトリが空です」と表示し、例外は発生しません。
+
+これで「ファイル一覧 → CSV テーブル → HTML iframe」の最小閉ループが完成します。Excel、PDF、JSON などは後から追加すれば十分です。
+
+#### ④ その他の設定ファイル
+
+`pyproject.toml`、`.streamlit/config.toml`、`snowflake.yml` は SiS デプロイ専用で、ローカルサンプルモードでは不要です。完全な内容は **10.2.4** を参照してください。
+
+### 10.1.5 ローカル実行（mise + uv + venv）
+
+ローカル開発では **mise 管理の Python** と **uv で作成するプロジェクト内 `.venv`** に統一し、グローバル Python へパッケージを入れません：
+
+```powershell
+cd scripts/streamlit_stage_file_viewer
+
+# 1. mise の Python でプロジェクト内仮想環境を作成
+uv venv .venv --python (mise which python)
+
+# 2. ローカルプレビュー用の依存関係をインストール
+#    （snowflake-snowpark-python は入れない）
+uv pip install --python .venv\Scripts\python.exe -r requirements-local.txt
+
+# 3. アプリ起動
+.\.venv\Scripts\python.exe -m streamlit run streamlit_app.py
+```
+
+仮想環境を有効化してから実行する場合：
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m streamlit run streamlit_app.py
+```
+
+ブラウザで `http://localhost:8501` を開き、サイドバーの「ローカルサンプル」を選択して、サンプルファイルを順番に確認します。
+
+> **実行時に出る 2 つの想定内メッセージ：**
+> 1. `pyproject.toml` は SiS コンテナランタイム用（`requires-python ~=3.11.0`）です。ローカルの mise が 3.12 の場合、`uv venv` がバージョン制約の不一致を警告しますが、サンプルコードは 3.11/3.12 共通構文のみを使用しているためローカルで問題なく動作します。SiS と完全に揃えたい場合は `mise install python@3.11` の後に `uv venv .venv --python 3.11` を実行してください。
+> 2. ローカル起動時に `"snowflake.sleep" is not a valid config option` と表示されます。この設定は SiS 専用のため、ローカルでは無視して問題ありません。
+
+ローカルから実 Stage に接続する場合は、同じ `.venv` に Snowpark を追加します：
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe snowflake-snowpark-python
+```
+
+```toml
+# ~/.snowflake/connections.toml
+[default]
+account = "<ORG>-<ACCOUNT>"
+user = "<USER>"
+authenticator = "externalbrowser"   # または password / key_pair
+warehouse = "COMPUTE_WH"
+database = "DOC_VIEWER_DB"
+schema = "DOCS"
+```
+
+その後、サイドバーのデータソースを「Snowflake Stage」に切り替え、`@DOC_VIEWER_DB.DOCS.DOC_STAGE` を入力します。
+
+### 10.1.6 ローカル検証結果（合格）
+
+検証環境：mise Python 3.12.15 + uv で作成した `.venv` / Streamlit 1.68.0 / pandas 3.1.2 / pypdf 7.2.0。依存関係はすべてプロジェクト内 `.venv` にインストールされ、グローバル Python 環境とは分離されています。
+
+Streamlit 公式の `AppTest` でサンプルファイルを順に切り替えた結果：
+
+| サンプルファイル | 解析経路 | 結果 |
+| :--- | :--- | :---: |
+| `config.json` | `st.json` | ✅ PASS |
+| `summary.csv` | CSV 解析 | ✅ PASS |
+| `logo.svg` | サンドボックス iframe | ✅ PASS |
+| `monthly_report.html` | サンドボックス iframe | ✅ PASS |
+| `readme.md` | Markdown 描画 | ✅ PASS |
+| `sales_2026.csv` | CSV エンコーディング / 区切り文字 | ✅ PASS |
+| `sample.pdf` | PDF 埋め込み + テキスト抽出 | ✅ PASS |
+| `summary.xlsx` | 2 シート Excel | ✅ PASS |
+
+初期描画と各ファイルへの切り替えはいずれも `exceptions=[]、errors=[]`。ローカルの `streamlit run` 起動後、HTTP は `200` を返しました。
+
+検証中に実際に修正した問題は次の 2 点です（コードには反映済み）：
+
+1. **SVG を `st.image` に直接渡せない**：`cannot identify image file` が発生するため、SVG テキストをサンドボックス iframe で描画する方式に変更；
+2. **`use_container_width` は非推奨化が進行**：`width="stretch"` に統一し、将来の Streamlit バージョンアップに備えた。
+
+---
+
+## 10.2 Streamlit in Snowflake へのデプロイ
+
+### 10.2.0 デプロイ順序（何を先に、何を後に）
+
+| 順序 | やること | 対応する小節 |
+| :---: | :--- | :--- |
+| 1 | Database / Schema / Stage を作成し、権限を付与 | 10.2.2 |
+| 2 | SnowSQL / CLI で PDF、Excel、CSV、HTML をアップロード | 10.2.3 |
+| 3 | `streamlit_app.py` などのプロジェクトファイルを配置 | 10.2.4 |
+| 4 | ワークスペースまたは Snowflake CLI でデプロイ | 10.2.5 |
+| 5 | リリース前チェックリストで確認 | 10.2.7 |
+
+> 10.1 のローカル検証を飛ばして本番投入しないでください。ローカルで動作確認してからデプロイする方が、トラブルシュートのコストを大幅に下げられます。
+
+### 10.2.1 前提条件
+
+| 項目 | 要件 |
+| :--- | :--- |
+| Python ランタイム | **コンテナで実行（Container Runtime）**。Legacy Warehouse は不可 |
+| コンピュートプール | `SYSTEM_COMPUTE_POOL_CPU` または自前の CPU コンピュートプール |
+| クエリウェアハウス | `LIST` などを実行する仮想ウェアハウス（例：`COMPUTE_WH`） |
+| ロール権限 | 対象 Database / Schema の `USAGE`、Stage の `READ` |
+| 依存関係 | コンテナランタイムが `pyproject.toml` に従い `openpyxl`、`xlrd`、`pypdf` をインストール |
+
+> 旧 Warehouse ランタイムでは Anaconda ホワイトリストのパッケージしか使えず、`pypdf` などが欠落する可能性があります。その場合でも PDF の埋め込みプレビューは利用できますが、テキスト抽出はフォールバックします。
+
+### 10.2.2 Database、Schema、Stage の初期化
+
+Snowsight のワークシートで実行します：
+
+```sql
+-- ==============================================================================
+-- Stage ファイルビューア：Database、Stage、権限の初期化
+-- Snowsight ワークシートで実行。アップロード（PUT）は SnowSQL / Snowflake CLI で実行
+-- ==============================================================================
+
+-- 1. Database と Schema
+CREATE DATABASE IF NOT EXISTS DOC_VIEWER_DB;
+CREATE SCHEMA IF NOT EXISTS DOC_VIEWER_DB.DOCS;
+
+-- 2. 内部 Stage（ディレクトリテーブルを有効化し、メタデータ検索に備える）
+CREATE STAGE IF NOT EXISTS DOC_VIEWER_DB.DOCS.DOC_STAGE
+  DIRECTORY = (ENABLE = TRUE)
+  ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')
+  COMMENT = 'Streamlit Stage ファイルビューアのソースファイル格納先';
+
+-- 3. ファイルアップロード（以下は SnowSQL / Snowflake CLI 専用。ワークシート不可）
+--    重要：バイナリファイルは AUTO_COMPRESS=FALSE 必須（gzip バイト列になるため）
+-- PUT file://C:\data\*.pdf   @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+-- PUT file://C:\data\*.xlsx  @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+-- PUT file://C:\data\*.csv   @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+-- PUT file://C:\data\*.html  @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+-- PUT file://C:\data\finance\* @DOC_VIEWER_DB.DOCS.DOC_STAGE/finance AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+
+-- 4. ディレクトリテーブル有効時、アップロード後にリフレッシュ
+ALTER STAGE DOC_VIEWER_DB.DOCS.DOC_STAGE REFRESH;
+
+-- 5. 実行ロールへの権限付与（<APP_ROLE> を実ロールに置換）
+-- GRANT USAGE ON DATABASE DOC_VIEWER_DB TO ROLE <APP_ROLE>;
+-- GRANT USAGE ON SCHEMA DOC_VIEWER_DB.DOCS TO ROLE <APP_ROLE>;
+-- GRANT READ ON STAGE DOC_VIEWER_DB.DOCS.DOC_STAGE TO ROLE <APP_ROLE>;
+
+-- 6. Stage にファイルが入ったか確認
+LIST @DOC_VIEWER_DB.DOCS.DOC_STAGE;
+```
+
+### 10.2.3 ファイルのアップロード
+
+`PUT` は **SnowSQL / Snowflake CLI** でのみ実行できます。Snowsight のワークシートでは使えません。バイナリファイルは必ず `AUTO_COMPRESS=FALSE` を付けます：
+
+```sql
+PUT file://C:\data\*.pdf   @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+PUT file://C:\data\*.xlsx  @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+PUT file://C:\data\*.csv   @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+PUT file://C:\data\*.html  @DOC_VIEWER_DB.DOCS.DOC_STAGE AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+PUT file://C:\data\finance\* @DOC_VIEWER_DB.DOCS.DOC_STAGE/finance AUTO_COMPRESS=FALSE OVERWRITE=TRUE;
+```
+
+アップロード後に `ALTER STAGE ... REFRESH;` を実行し、`LIST @DOC_VIEWER_DB.DOCS.DOC_STAGE;` でファイルを確認します。
+
+### 10.2.4 設定ファイル 3 点セット
+
+**`snowflake.yml`**
+
+```yaml
+definition_version: 2
+entities:
+  streamlit_app:
+    type: streamlit
+    main_file: streamlit_app.py
+    title: "Stage ファイルビューア"
+    query_warehouse: "COMPUTE_WH"
+    compute_pool: "SYSTEM_COMPUTE_POOL_CPU"
+    artifacts:
+      - pyproject.toml
+      - streamlit_app.py
+      - .streamlit/config.toml
+```
+
+**`pyproject.toml`**
+
+```toml
+[project]
+name = "streamlit-stage-file-viewer"
+requires-python = "~=3.11.0"
+version = "0.1.0"
+description = "Streamlit in Snowflake app to browse and preview PDF/Excel/CSV/HTML files stored in a stage"
+dependencies = [
+    "streamlit[snowflake]",
+    "pandas",
+    "openpyxl>=3.1",
+    "xlrd>=2.0.1",
+    "pypdf>=4.0",
+]
+```
+
+**`.streamlit/config.toml`**
+
+```toml
+[theme]
+base = "light"
+primaryColor = "#0FDC78"
+
+[snowflake.sleep]
+streamlitSleepTimeoutMinutes = 15
+```
+
+### 10.2.5 デプロイ方法
+
+**方法 A：Snowsight ワークスペース（初心者向け）**
+
+1. Workspaces → Streamlit → 新規アプリを作成し、Python 環境で **「コンテナで実行」** を選択；
+2. `streamlit_app.py`、`pyproject.toml`、`.streamlit/config.toml` をワークスペースに配置；
+3. 「実行」で検証し、右上の「展開 (Deploy)」をクリック。対象 Database / Schema と `COMPUTE_WH` を選択；
+4. Streamlit 一覧からデプロイ済みアプリを開き、Stage 名を実環境の値に変更。
+
+**方法 B：Snowflake CLI（Git 管理向け）**
+
+```powershell
+cd scripts/streamlit_stage_file_viewer
+snow streamlit deploy
+```
+
+### 10.2.6 権限・コスト・制約
+
+- **権限**：アプリ内の `LIST` とファイル読み込みはすべて**ログイン中のユーザー**として実行され、権限昇格はありません。対象ロールに `READ ON STAGE` を付与するだけで十分です。
+- **コスト**：一覧と解析結果は 5 分間キャッシュ。テーブル 500 行、PDF 20 ページ、埋め込み 15 MB の 3 重上限を設けています。`streamlitSleepTimeoutMinutes = 15` とウェアハウスの `AUTO_SUSPEND = 60` を併用し、アイドル時の課金を抑えます。
+- **大容量ファイル**：15 MB を超える PDF はブラウザ埋め込みをスキップしますが、テキスト抽出とダウンロードは可能です。超大容量ファイルは `GET_PRESIGNED_URL` または SnowSQL の `GET` を利用してください。
+- **セキュリティ**：Stage 上の HTML はスクリプトを含む可能性があります。アプリはサンドボックス iframe で描画しますが、信頼できる提供元のファイルだけを Stage に置いてください。
+- **エンコーディング**：CSV は `UTF-8 / CP932 / Shift_JIS / EUC-JP` に対応。他のエンコーディングが必要な場合は、`decode_text` と `load_csv` の候補リストに追加してください。
+
+### 10.2.7 リリース前チェックリスト
+
+- [ ] `LIST @stage` でファイルが見え、アプリの一覧と一致する；
+- [ ] PDF が埋め込み表示され、テキスト抽出も空でない（スキャン PDF を除く）；
+- [ ] Excel の複数シートを切り替えられ、行数が 500 を超えない；
+- [ ] CSV の日本語が文字化けせず、区切り文字も正しく認識される；
+- [ ] HTML が描画され、ソースも展開できる；
+- [ ] ダウンロードボタンで元ファイルを取得できる；
+- [ ] 権限のないロールに切り替えた場合、白画面ではなく明確な権限エラーが出る；
+- [ ] 15 分アイドル後にアプリがスリープし、ウェアハウスも自動停止する。
+
+> 本節を完了すると、第 10 章は「構造化テーブル探索（第 4 節）+ 非構造化ファイルプレビュー（10.1 / 10.2）」という可視化能力の閉ループを形成します。
+
+---
+
 ## 🧭 本章のまとめと次章への接続
 
 本章の抜本的再構成を通じて、Streamlit in Snowflake の近代的な全体像が完全に整理されました：
 1. **認識の刷新**：**コンテナランタイム（SPCS・公式標準・約 0.11 credits/h）** と **ウェアハウスランタイム（Legacy・1.0 credit/h）** の圧倒的なコスト・機能格差を把握；
 2. **正統派フローの確立**：**モダンワークスペース（`snowflake.yml` ＋ `pyproject.toml`）** で安全に開発し、右上の **`「展開 (Deploy)」`** ボタンで本番 DWH へ一括配備するリリースサイクルを体得；
 3. **防護策の完備**：`@st.cache_data`、15 分 WebSocket タイムアウト、`streamlitSleepTimeoutMinutes` による多重防衛壁を構築。
+4. **非構造化ファイルの可視化**：Stage 上の PDF / Excel / CSV / HTML をプレビューするアプリを、ローカルと SiS の両方で動作する形で実装。
 
 次章では、本プロジェクト全体の総仕上げとなるコストガバナンスの最終章へ進みます：
 👉 **[第 11 章：Snowflake コスト計算とリソースモニターガバナンス実践（Resource Monitor とクレジット消費の精密管理）](./11_snowflake_cost_management.md)**！

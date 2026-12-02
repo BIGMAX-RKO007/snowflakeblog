@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>月次取引レポート</title>
+  <style>
+    body { font-family: "Segoe UI", "Yu Gothic", sans-serif; margin: 32px; color: #1f2937; background: #f8fafc; }
+    h1 { font-size: 22px; margin: 0 0 8px; }
+    p.meta { color: #6b7280; font-size: 13px; margin: 0 0 24px; }
+    .cards { display: flex; gap: 16px; margin-bottom: 24px; }
+    .card { flex: 1; background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; }
+    .card .label { color: #6b7280; font-size: 12px; }
+    .card .value { font-size: 22px; font-weight: 600; margin-top: 6px; color: #0f766e; }
+    table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; overflow: hidden; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid #eef2f7; text-align: left; font-size: 13px; }
+    th { background: #f1f5f9; color: #334155; }
+    .bar { height: 10px; border-radius: 999px; background: #0fdc78; }
+  </style>
+</head>
+<body>
+  <h1>月次取引レポート（サンプル）</h1>
+  <p class="meta">対象期間：2026-11-01 〜 2026-11-30 / 作成：データ基盤チーム</p>
+
+  <div class="cards">
+    <div class="card"><div class="label">取引件数</div><div class="value">10 件</div></div>
+    <div class="card"><div class="label">国内株式 売買代金</div><div class="value">¥ 552,400</div></div>
+    <div class="card"><div class="label">手数料合計</div><div class="value">¥ 4,950</div></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>商品</th><th>件数</th><th>構成比</th><th>売買代金</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>国内株式</td><td>4</td><td><div class="bar" style="width:56%"></div></td><td>¥ 552,400</td></tr>
+      <tr><td>投資信託</td><td>2</td><td><div class="bar" style="width:32%"></div></td><td>¥ 31,738</td></tr>
+      <tr><td>米国株式</td><td>2</td><td><div class="bar" style="width:18%"></div></td><td>¥ 3,494</td></tr>
+      <tr><td>債券</td><td>2</td><td><div class="bar" style="width:100%"></div></td><td>¥ 800,000</td></tr>
+    </tbody>
+  </table>
+</body>
+</html>
