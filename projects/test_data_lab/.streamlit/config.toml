@@ -1,0 +1,6 @@
+[theme]
+base = "light"
+primaryColor = "#0FDC78"
+
+[snowflake.sleep]
+streamlitSleepTimeoutMinutes = 15

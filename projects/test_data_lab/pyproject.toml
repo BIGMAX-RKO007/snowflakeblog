@@ -1,0 +1,12 @@
+[project]
+name = "test-data-lab"
+requires-python = "~=3.11.0"
+version = "0.1.0"
+description = "Streamlit in Snowflake app to compare CSV / Excel / PDF / Excel-HTML renderings of the same test_data"
+dependencies = [
+    "streamlit[snowflake]",
+    "pandas",
+    "openpyxl>=3.1",
+    "pypdf>=4.0",
+    "pypdfium2>=4.0",
+]

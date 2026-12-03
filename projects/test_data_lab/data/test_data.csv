@@ -1,0 +1,27 @@
+﻿テーブル,,,,,,,,
+No.,name,type,kind,null?,default,primary key,unique key,comment
+1,DATABASE_NAME,VARCHAR(16777216),COLUMN,N,,N,N,データベース名
+2,DATABASE_OWNER,VARCHAR(16777216),COLUMN,N,,N,N,スキーマを所有するロールの名称
+3,IS_TRANSIENT,VARCHAR(3),COLUMN,Y,,N,N,一時テーブル（transient table）かどうか
+4,COMMENT,VARCHAR(16777216),COLUMN,Y,,N,N,データベースに関するコメント
+5,CREATED,TIMESTAMP_LTZ(9),COLUMN,Y,,N,N,データベースの作成日時
+6,LAST_ALTERED,TIMESTAMP_LTZ(9),COLUMN,Y,,N,N,データベースの最終変更日時
+7,RETENTION_TIME,"NUMBER(9,0)",COLUMN,Y,,N,N,Time Travel（タイムトラベル）のために履歴データを保持する日数
+8,TYPE,VARCHAR(16777216),COLUMN,N,,N,N,データベースのタイプ
+9,REPLICABLE_WITH_FAILOVER_GROUPS,VARCHAR(16777216),COLUMN,Y,,N,N,このオブジェクトがフェイルオーバーグループによってレプリケーション可能かどうか
+10,OWNER_ROLE_TYPE,VARCHAR(16777216),COLUMN,Y,,N,N,データベースを所有するロールのタイプ
+,,,,,,,,
+写真,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+,,,,,,,,
+グラフ,,,,,,,,
